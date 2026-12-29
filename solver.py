@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Arithmetic image CAPTCHA solver — ddddocr + palette cleanup, no GPU, no model download.
+"""Arithmetic image CAPTCHA solver - ddddocr + palette cleanup, no GPU, no model download.
 
 Usage:
     python3 solver.py captcha.png            # prints the numeric answer
-    python3 solver.py captcha.png --debug    # show each preprocessing variant's OCR
+    python3 solver.py captcha.png --debug    # show per-variant OCR and ranked candidates
     python3 solver.py captcha.png --all      # print ranked fallback candidates too
 
 Setup:  pip install ddddocr Pillow numpy
@@ -31,10 +31,17 @@ BG = np.array((231, 237, 239), dtype=np.int16)
 # Characters ddddocr occasionally substitutes for printed digits / operators.
 DIGIT_MAP = {'O': '0', 'o': '0', 'D': '0', 'l': '1', 'i': '1', 'I': '1',
              'Z': '2', 'z': '2', 'S': '5', 's': '5', 'B': '8', 'G': '6', 'g': '9'}
-PLUS_CHARS = set('+土十tT士±')
-MINUS_CHARS = set('-—_~')
+PLUS_CHARS = set('+土十tT士±主王丰手毛')
+MINUS_CHARS = set('-\u2014_~一二三')
 MUL_CHARS = set('xX*×')
 EXPR_RE = re.compile(r'\d+(?:[+\-*]\d+)+')
+
+WEIGHTS = {'bw2': 2, 'bw3': 2, 'denoise': 1.5,
+           't60n3': 1.5, 't60n4': 1.5, 't20n3': 1.5, 't20n4': 1.2,
+           'raw': 1}
+FULL_VIEWS = {'raw', 'bw2', 'bw3', 'denoise',
+              't20n3', 't20n3d', 't20n4', 't20n4d',
+              't60n3', 't60n3d', 't60n4', 't60n4d'}
 
 
 def to_png(mask, up=3, pad=24, dilate=0):
@@ -49,6 +56,19 @@ def to_png(mask, up=3, pad=24, dilate=0):
     buf = io.BytesIO()
     out.save(buf, format='PNG')
     return buf.getvalue()
+
+
+def neighbours(mask):
+    """Count 8-connected same-colour neighbours for each pixel (numpy only)."""
+    m = np.pad(mask.astype(np.int16), 1, mode='reflect')
+    return sum(m[1 + dy:1 + dy + mask.shape[0], 1 + dx:1 + dx + mask.shape[1]]
+               for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dy, dx) != (0, 0))
+
+
+def dilate2(mask):
+    """2x2 dilation (numpy only)."""
+    m = np.pad(mask.astype(bool), ((1, 0), (1, 0)))
+    return m[:-1, :-1] | m[:-1, 1:] | m[1:, :-1] | m[1:, 1:]
 
 
 def make_variants(path):
@@ -68,14 +88,27 @@ def make_variants(path):
                 for dy in range(3) for dx in range(3))
     variants['denoise'] = to_png(count >= 3, up=3, dilate=1)
 
-    # Individual colour channels rescue glyphs buried under same-colour noise.
+    # Exact flat-colour masks: 1px noise lines disappear when keeping only
+    # pixels with >=3 same-colour neighbours (glyph strokes are 2-3px thick).
+    for tol in (20, 60):
+        ms = [(dist_col[:, :, i] < tol) for i in range(4)]
+        for thr in (3, 4):
+            keep = np.zeros(fg.shape, dtype=bool)
+            for m in ms:
+                keep |= neighbours(m) >= thr
+            variants[f't{tol}n{thr}'] = to_png(keep, up=3)
+            variants[f't{tol}n{thr}d'] = to_png(dilate2(keep), up=3)
+
+    # Individual colour channels rescue glyphs/operators buried under other colours.
     for i in range(4):
         variants[f'c{i}'] = to_png((dist_col[:, :, i] < dist_bg) & (dist_col[:, :, i] < 90), up=3)
+        variants[f'x{i}'] = to_png(dist_col[:, :, i] < 20, up=3)
+        variants[f'n{i}'] = to_png(neighbours(dist_col[:, :, i] < 20) >= 3, up=3)
     return variants
 
 
-def normalize(text):
-    """Map OCR substitutions to digits/operators and extract arithmetic expressions."""
+def map_chars(text):
+    """Map OCR substitutions to digits/operators, keeping unmatched chars out."""
     out = []
     for ch in text:
         if ch in DIGIT_MAP:
@@ -88,7 +121,12 @@ def normalize(text):
             out.append('*')
         elif ch.isdigit() or ch in '+-*':
             out.append(ch)
-    return EXPR_RE.findall(''.join(out))
+    return ''.join(out)
+
+
+def normalize(text):
+    """Extract valid arithmetic expressions from a raw OCR string."""
+    return EXPR_RE.findall(map_chars(text))
 
 
 def eval_expr(expr):
@@ -111,11 +149,8 @@ def eval_expr(expr):
 
 
 def fallback_candidates(texts):
-    """When the operator was dropped by OCR, guess plausible A+B / A-B expressions.
-
-    Returns (expression -> score); favour balanced operands and '+' over '-'.
-    """
-    digits = max((re.sub(r'\D', '', t) for t in texts), key=len, default='')
+    """When the operator was dropped by OCR, guess plausible A+B / A-B expressions."""
+    digits = max((re.sub(r'\D', '', map_chars(t)) for t in texts), key=len, default='')
     cands = Counter()
     n = len(digits)
     if 2 <= n <= 5:
@@ -125,32 +160,110 @@ def fallback_candidates(texts):
             cands[f'{a}+{b}'] += 2 + balance
             cands[f'{a}-{b}'] += 1 + balance
         if n >= 3:
-            cands['+'.join(digits)] += 1            # e.g. '345' -> '3+4+5'
-            cands[f'{digits[:-2]}+{digits[-2]}+{digits[-1]}'] += 1  # '2513' -> '25+1+3'
+            cands['+'.join(digits)] += 1
     return cands
 
 
-def solve(path, debug=False):
-    ocr = ddddocr.DdddOcr(show_ad=False)
-    variants = make_variants(path)
+def lcs(a, b):
+    dp = [0] * (len(b) + 1)
+    for ca in a:
+        prev = 0
+        for j, cb in enumerate(b, 1):
+            tmp = dp[j]
+            dp[j] = prev + 1 if ca == cb else max(dp[j], dp[j - 1])
+            prev = tmp
+    return dp[-1]
+
+
+def vote_expressions(raw_texts):
+    """Baseline voting across renderings, favouring complete expressions."""
     votes = Counter()
-    raw_texts = []
-    for name, png in variants.items():
-        raw = ocr.classification(png)
-        raw_texts.append(raw)
+    for name, raw in raw_texts.items():
         for e in normalize(raw):
             votes[e] += 2 if name in ('bw2', 'bw3') else 1
-        if debug:
+    if not votes:
+        return None, 'low', []
+    ordered = sorted(votes.items(), key=lambda kv: (-kv[1], -len(kv[0])))
+    conf = 'high' if sum(votes.values()) >= 3 else 'low'
+    return ordered[0][0], conf, ordered
+
+
+def build_candidates(raw_texts, prior):
+    """Score plausible A op B expressions against digit consensus and operator votes."""
+    runs, ops, lengths = [], Counter(), Counter()
+    for name, raw in raw_texts.items():
+        w = WEIGHTS.get(name, 1.0)
+        norm = map_chars(raw)
+        ds = re.sub(r'\D', '', norm)
+        # The unfiltered renderings are the cleanest: trust their digits more.
+        if name in ('raw', 'bw2', 'bw3'):
+            w *= 3.0
+        if name in FULL_VIEWS and 2 <= len(ds) <= 4:
+            runs.append((ds, w))
+            lengths[len(ds)] += w
+        elif name not in FULL_VIEWS:
+            for r in re.findall(r'\d+', norm):
+                if 2 <= len(r) <= 4:
+                    runs.append((r, w * 0.7))
+        for o in re.findall(r'[+\-*]', norm):
+            ops[o] += w * 3.0
+    if not lengths:
+        return []
+    L = max(l for l, w in lengths.items() if w >= 1.0)
+    cands = set()
+    for ds, _ in runs:
+        for split in range(1, len(ds)):
+            a, b = ds[:split], ds[split:]
+            if len(a) > 2 or len(b) > 2:
+                continue
+            ai, bi = int(a), int(b)
+            for op in '+-*':
+                if op == '*' and (ai > 9 or bi > 9):
+                    continue
+                if eval_expr(f'{ai}{op}{bi}') < 0:
+                    continue
+                cands.add(f'{ai}{op}{bi}')
+    if prior:
+        cands.add(prior)
+    ot = sum(ops.values())
+    ranked = []
+    for c in cands:
+        m = re.search(r'[+\-*]', c)
+        op, digits = m.group(0), c[:m.start()] + c[m.start() + 1:]
+        score = sum((lcs(digits, r) / L) * 3.0 * w for r, w in runs)
+        if ot:
+            score += 5.0 * ops[op] / ot
+        ranked.append((c, eval_expr(c), score))
+    return sorted(ranked, key=lambda kv: -kv[2])
+
+
+_OCR = None
+
+
+def get_ocr():
+    global _OCR
+    if _OCR is None:
+        _OCR = ddddocr.DdddOcr(show_ad=False)
+    return _OCR
+
+
+def solve(path, debug=False):
+    ocr = get_ocr()
+    variants = make_variants(path)
+    raw_texts = {name: ocr.classification(png) for name, png in variants.items()}
+    if debug:
+        for name, raw in raw_texts.items():
             print(f'  {name:8s} -> {raw!r:16s} exprs={normalize(raw)}')
 
-    if votes:
-        # prefer most votes, then the most complete expression
-        ordered = sorted(votes.items(), key=lambda kv: (-kv[1], -len(kv[0])))
-        confidence = 'high' if sum(votes.values()) >= 3 else 'low'
-        ranked = [(e, eval_expr(e), w) for e, w in ordered]
-        return ordered[0][0], eval_expr(ordered[0][0]), confidence, ranked
+    prior, conf, votes = vote_expressions(raw_texts)
+    ranked = build_candidates(raw_texts, prior)
+    if ranked:
+        best, answer, score = ranked[0]
+        margin = score - ranked[1][2] if len(ranked) > 1 else score
+        confidence = 'high' if (conf == 'high' and best == prior) or margin >= 4 else 'low'
+        return best, answer, confidence, ranked
 
-    cands = fallback_candidates(raw_texts)
+    cands = fallback_candidates(list(raw_texts.values()))
     if cands:
         ordered = sorted(cands.items(), key=lambda kv: (-kv[1], len(kv[0])))
         ranked = [(e, eval_expr(e), w) for e, w in ordered]
@@ -171,11 +284,11 @@ def main():
         sys.exit(1)
     if args.debug:
         print(f'  => expression={expr} answer={answer} confidence={confidence}')
-        for e, val, w in ranked:
-            print(f'  {e} = {val}  (votes {w})')
+        for e, val, w in ranked[:10]:
+            print(f'  {e} = {val}  (score {w:.1f})')
     elif args.all:
         for e, val, w in ranked:
-            print(f'  {e} = {val}  (votes {w})', file=sys.stderr)
+            print(f'  {e} = {val}  (score {w:.1f})', file=sys.stderr)
     print(answer)
 
 
